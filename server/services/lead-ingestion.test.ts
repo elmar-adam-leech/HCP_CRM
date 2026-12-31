@@ -469,6 +469,94 @@ describe('ingestLead tracking and contact mapping', () => {
     );
   });
 
+  it('does not copy an ambiguous submitted address onto the ranked contact', async () => {
+    h.identitySelectResults = [[
+      makeContact({
+        id: 'email-owner',
+        name: 'Ada Example',
+        emails: ['ada@example.test'],
+        phones: [],
+        address: '100 Old St, Austin, TX 78701',
+        street: '100 Old St',
+        city: 'Austin',
+        state: 'TX',
+        zip: '78701',
+      }),
+      makeContact({
+        id: 'phone-owner',
+        name: 'Different Person',
+        emails: ['other@example.test'],
+        phones: ['(415) 555-1212'],
+        address: '9 Other Rd, Dallas, TX 75201',
+        street: '9 Other Rd',
+        city: 'Dallas',
+        state: 'TX',
+        zip: '75201',
+      }),
+    ]];
+    h.contact = makeContact({
+      id: 'email-owner',
+      name: 'Ada Example',
+      emails: ['ada@example.test'],
+      phones: [],
+      address: '100 Old St, Austin, TX 78701',
+      street: '100 Old St',
+      city: 'Austin',
+      state: 'TX',
+      zip: '78701',
+    });
+    h.storage.getContact.mockResolvedValue(h.contact);
+    h.selectResults = [[]];
+
+    const result = await ingestLead(TENANT, input({
+      name: 'Ada Example',
+      emails: ['ada@example.test'],
+      phones: ['4155551212'],
+      address: '200 New Ave, Houston, TX 77002',
+      street: '200 New Ave',
+      city: 'Houston',
+      state: 'TX',
+      zip: '77002',
+      identityPolicy: 'two-field',
+      identityAmbiguityPolicy: 'attach',
+    }));
+
+    expect(result.identityAmbiguous).toBe(true);
+    expect(result.contact.id).toBe('email-owner');
+    expect(result.contact.address).toBe('100 Old St, Austin, TX 78701');
+    expect(result.contact.street).toBe('100 Old St');
+    expect(result.contact.city).toBe('Austin');
+    expect(result.contact.state).toBe('TX');
+    expect(result.contact.zip).toBe('78701');
+    const profileWrites = h.storage.updateContact.mock.calls.filter(([, patch]) => (
+      patch && typeof patch === 'object' && (
+        'emails' in patch
+        || 'phones' in patch
+        || 'name' in patch
+        || 'address' in patch
+        || 'street' in patch
+        || 'city' in patch
+        || 'state' in patch
+        || 'zip' in patch
+      )
+    ));
+    expect(profileWrites).toHaveLength(0);
+    expect(h.storage.createLead).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining('Submitted address: 200 New Ave, Houston, TX 77002'),
+        rawPayload: expect.stringContaining('200 New Ave'),
+      }),
+      TENANT,
+    );
+    expect(h.storage.updateContact).toHaveBeenCalledWith(
+      'email-owner',
+      expect.objectContaining({
+        notes: expect.stringContaining('Submitted address: 200 New Ave, Houston, TX 77002'),
+      }),
+      TENANT,
+    );
+  });
+
   it('breaks webhook ranking ties by most recent activity, then lowest id', async () => {
     h.identitySelectResults = [[
       makeContact({

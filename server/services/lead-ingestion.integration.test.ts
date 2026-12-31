@@ -382,6 +382,78 @@ d('lead ingestion two-field identity (real Postgres)', () => {
     expect(savedLead.rawPayload).toContain('(415) 555-1212');
   });
 
+  it('does not overwrite the ranked contact address when the webhook match is ambiguous', async () => {
+    const [emailOwner] = await db.insert(contacts).values({
+      name: 'Ada Example',
+      emails: ['ada@example.test'],
+      phones: [],
+      address: '100 Old St, Austin, TX 78701',
+      street: '100 Old St',
+      city: 'Austin',
+      state: 'TX',
+      zip: '78701',
+      contractorId,
+      type: 'lead',
+      status: 'new',
+    }).returning();
+    await db.insert(contacts).values({
+      name: 'Someone Else',
+      emails: ['other@example.test'],
+      phones: ['(415) 555-1212'],
+      address: '9 Other Rd, Dallas, TX 75201',
+      street: '9 Other Rd',
+      city: 'Dallas',
+      state: 'TX',
+      zip: '75201',
+      contractorId,
+      type: 'lead',
+      status: 'new',
+    });
+
+    const result = await ingestLead(contractorId, leadInput({
+      identityAmbiguityPolicy: 'attach',
+      source: 'webhook',
+      address: '200 New Ave, Houston, TX 77002',
+      street: '200 New Ave',
+      city: 'Houston',
+      state: 'TX',
+      zip: '77002',
+      rawPayload: JSON.stringify({
+        name: 'Ada Example',
+        email: 'ada@example.test',
+        phone: '(415) 555-1212',
+        address: '200 New Ave, Houston, TX 77002',
+        street: '200 New Ave',
+        city: 'Houston',
+        state: 'TX',
+        zip: '77002',
+      }),
+    }));
+
+    expect(result.identityAmbiguous).toBe(true);
+    expect(result.contact.id).toBe(emailOwner.id);
+    const [savedContact] = await db.select().from(contacts).where(and(
+      eq(contacts.id, emailOwner.id),
+      eq(contacts.contractorId, contractorId),
+    ));
+    const [savedLead] = await db.select().from(leads).where(and(
+      eq(leads.id, result.lead.id),
+      eq(leads.contractorId, contractorId),
+    ));
+
+    expect(savedContact.address).toBe('100 Old St, Austin, TX 78701');
+    expect(savedContact.street).toBe('100 Old St');
+    expect(savedContact.city).toBe('Austin');
+    expect(savedContact.state).toBe('TX');
+    expect(savedContact.zip).toBe('78701');
+    expect(savedContact.notes).toContain('Submitted address:');
+    expect(savedContact.notes).toContain('200 New Ave');
+    expect(savedLead.message).toContain('Submitted address:');
+    expect(savedLead.message).toContain('200 New Ave');
+    expect(savedLead.rawPayload).toContain('200 New Ave');
+    expect(savedLead.rawPayload).toContain('77002');
+  });
+
   it('attaches a webhook lead when contacts share a phone but not an email', async () => {
     const [first] = await db.insert(contacts).values({
       name: 'Ada Example',

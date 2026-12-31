@@ -94,16 +94,61 @@ export interface IngestLeadResult {
 
 const IDENTITY_REVIEW_TAG = 'identity-review';
 
+function submittedAddressSummary(input: {
+  address?: string;
+  street?: string;
+  city?: string;
+  state?: string;
+  zip?: string;
+}): string {
+  const parts = [input.address, input.street, input.city, input.state, input.zip]
+    .map((part) => part?.trim())
+    .filter((part): part is string => !!part);
+  return [...new Set(parts)].join(', ') || '(none)';
+}
+
 function submittedIdentitySummary(
   name: string,
   emails: string[],
   phones: string[],
+  address: {
+    address?: string;
+    street?: string;
+    city?: string;
+    state?: string;
+    zip?: string;
+  },
 ): string {
   return [
     `Submitted name: ${name}`,
     `Submitted emails: ${emails.join(', ') || '(none)'}`,
     `Submitted phones: ${phones.join(', ') || '(none)'}`,
+    `Submitted address: ${submittedAddressSummary(address)}`,
   ].join('; ');
+}
+
+function submittedIdentityPayload(
+  name: string,
+  emails: string[],
+  phones: string[],
+  address: {
+    address?: string;
+    street?: string;
+    city?: string;
+    state?: string;
+    zip?: string;
+  },
+): string {
+  return JSON.stringify({
+    name,
+    emails,
+    phones,
+    address: address.address,
+    street: address.street,
+    city: address.city,
+    state: address.state,
+    zip: address.zip,
+  });
 }
 
 function identityReviewNote(
@@ -122,10 +167,35 @@ function leadMessageWithSubmittedIdentity(
   return `${message}\n${submittedIdentity}`;
 }
 
-function enrichmentWithoutIdentityFields<T extends { emails?: string[] }>(
+function enrichmentWithoutIdentityFields<T extends {
+  emails?: string[];
+  phones?: string[];
+  address?: string;
+  street?: string;
+  city?: string;
+  state?: string;
+  zip?: string;
+  latitude?: unknown;
+  longitude?: unknown;
+  lat?: unknown;
+  lng?: unknown;
+}>(
   input: T,
 ): T {
-  return { ...input, emails: undefined };
+  return {
+    ...input,
+    emails: undefined,
+    phones: undefined,
+    address: undefined,
+    street: undefined,
+    city: undefined,
+    state: undefined,
+    zip: undefined,
+    latitude: undefined,
+    longitude: undefined,
+    lat: undefined,
+    lng: undefined,
+  };
 }
 
 async function markIdentityReview(
@@ -348,7 +418,8 @@ async function ingestLeadAttempt(
     let identityAmbiguous = false;
     let candidateIds: string[] = [];
     const attachAmbiguousIdentity = input.identityAmbiguityPolicy === 'attach' && !!twoFieldIdentity;
-    const submittedIdentity = submittedIdentitySummary(input.name, emails, normalizedPhones);
+    const submittedIdentity = submittedIdentitySummary(input.name, emails, normalizedPhones, input);
+    const submittedPayload = submittedIdentityPayload(input.name, emails, normalizedPhones, input);
 
     if (submissionLead && receiptContact) {
       // The previous attempt may have committed the contact and lead but
@@ -403,11 +474,7 @@ async function ingestLeadAttempt(
           submissionLead,
           contractorId,
           submittedIdentity,
-          input.rawPayload ?? JSON.stringify({
-            name: input.name,
-            emails,
-            phones: normalizedPhones,
-          }),
+          input.rawPayload ?? submittedPayload,
         );
       }
       return {
@@ -568,11 +635,7 @@ async function ingestLeadAttempt(
             retainedLead,
             contractorId,
             submittedIdentity,
-            input.rawPayload ?? JSON.stringify({
-              name: input.name,
-              emails,
-              phones: normalizedPhones,
-            }),
+            input.rawPayload ?? submittedPayload,
           );
         }
         return {
@@ -684,7 +747,7 @@ async function ingestLeadAttempt(
       ? leadMessageWithSubmittedIdentity(input.message, submittedIdentity)
       : input.message,
     rawPayload: input.rawPayload ?? (identityAmbiguous
-      ? JSON.stringify({ name: input.name, emails, phones: normalizedPhones })
+      ? submittedPayload
       : undefined),
     utmSource: input.utmSource,
     utmMedium: input.utmMedium,
