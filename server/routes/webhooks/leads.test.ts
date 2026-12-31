@@ -190,6 +190,7 @@ describe('POST /api/webhooks/:contractorId/leads intake mapping', () => {
       utmContent: 'hero',
       tags: ['VIP', 'Repeat', 'vip'],
       identityPolicy: 'two-field',
+      identityAmbiguityPolicy: 'attach',
       activityNote: '**Webhook lead received**\n\nPlease call after 5',
     });
   });
@@ -235,15 +236,72 @@ describe('POST /api/webhooks/:contractorId/leads intake mapping', () => {
       submissionId: 'provider-submission-123',
       activityExternalId: 'webhook:provider-submission-123',
       identityPolicy: 'two-field',
+      identityAmbiguityPolicy: 'attach',
     });
   });
 
-  it('returns an actionable conflict when two-field matching is ambiguous', async () => {
+  it('returns success and a review notice when two-field matching is ambiguous', async () => {
     const app = makeApp();
-    mocks.ingestLead.mockRejectedValueOnce(Object.assign(
-      new Error('Multiple contacts match'),
-      { code: 'LEAD_IDENTITY_AMBIGUOUS' },
-    ));
+    mocks.ingestLead.mockResolvedValueOnce({
+      ...makeResult(),
+      isNewContact: false,
+      identityAmbiguous: true,
+      candidateIds: ['contact-a', 'contact-b'],
+      contact: { id: 'contact-a', bookingCode: 'BOOK123' },
+      lead: {
+        id: 'lead-ambiguous',
+        contactId: 'contact-a',
+        status: 'new',
+        source: 'Website',
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      },
+    });
+
+    const response = await call(app, {
+      name: 'Ambiguous Lead',
+      email: 'ambiguous@example.com',
+      phone: '555-111-2222',
+      source: 'Website',
+      submissionId: 'provider-ambiguous-1',
+    }, tenantId, apiKey);
+
+    expect(response.status).toBe(201);
+    expect(response.body).toEqual(expect.objectContaining({
+      success: true,
+      leadId: 'lead-ambiguous',
+      contactId: 'contact-a',
+      identityAmbiguous: true,
+      candidateIds: ['contact-a', 'contact-b'],
+    }));
+    expect(mocks.ingestLead.mock.calls[0][1]).toMatchObject({
+      identityPolicy: 'two-field',
+      identityAmbiguityPolicy: 'attach',
+    });
+    expect(mocks.notifyLeadIdentityAmbiguity).toHaveBeenCalledWith(
+      tenantId,
+      'webhook',
+      'provider-ambiguous-1',
+      expect.any(Error),
+      'Review the duplicate contacts and reassign the lead if needed.',
+      expect.objectContaining({
+        leadId: 'lead-ambiguous',
+        submittedName: 'Ambiguous Lead',
+        source: 'Website',
+        email: 'ambiguous@example.com',
+        phone: expect.any(String),
+      }),
+    );
+  });
+
+  it('returns 200 with identityAmbiguous when an ambiguous webhook lead is deduplicated', async () => {
+    const app = makeApp();
+    mocks.ingestLead.mockResolvedValueOnce({
+      ...makeResult(),
+      isNewContact: false,
+      skippedDuplicateLead: true,
+      identityAmbiguous: true,
+      candidateIds: ['contact-a', 'contact-b'],
+    });
 
     const response = await call(app, {
       name: 'Ambiguous Lead',
@@ -251,17 +309,12 @@ describe('POST /api/webhooks/:contractorId/leads intake mapping', () => {
       phone: '555-111-2222',
     }, tenantId, apiKey);
 
-    expect(response.status).toBe(409);
+    expect(response.status).toBe(200);
     expect(response.body).toEqual(expect.objectContaining({
-      code: 'LEAD_IDENTITY_AMBIGUOUS',
-      message: expect.stringContaining('Multiple existing contacts'),
+      success: true,
+      deduplicated: true,
+      identityAmbiguous: true,
     }));
-    expect(mocks.notifyLeadIdentityAmbiguity).toHaveBeenCalledWith(
-      tenantId,
-      'webhook',
-      undefined,
-      expect.objectContaining({ code: 'LEAD_IDENTITY_AMBIGUOUS' }),
-    );
   });
 
   it.each([

@@ -1,4 +1,4 @@
-import { contacts } from '@shared/schema';
+import { activities, contacts, leads } from '@shared/schema';
 import { db } from '../db';
 import { and, eq, or, sql } from 'drizzle-orm';
 import { isValidPhoneNumber, normalizePhoneNumber } from '../utils/phone-normalizer';
@@ -73,17 +73,57 @@ function matchingFields(
   };
 }
 
+export interface ResolvedLeadIdentityContact {
+  contactId: string | null;
+  ambiguous: boolean;
+  candidateIds: string[];
+}
+
+interface RankedIdentityCandidate {
+  id: string;
+  fields: { name: boolean; email: boolean; phone: boolean };
+  count: number;
+  lastLeadOrActivityAt: number;
+  updatedAt: number;
+}
+
+function timestampMs(value: Date | string | null | undefined): number {
+  if (!value) return 0;
+  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function compareRankedCandidates(a: RankedIdentityCandidate, b: RankedIdentityCandidate): number {
+  const bothA = a.fields.email && a.fields.phone ? 1 : 0;
+  const bothB = b.fields.email && b.fields.phone ? 1 : 0;
+  if (bothA !== bothB) return bothB - bothA;
+  if (a.count !== b.count) return b.count - a.count;
+  if (a.lastLeadOrActivityAt !== b.lastLeadOrActivityAt) {
+    return b.lastLeadOrActivityAt - a.lastLeadOrActivityAt;
+  }
+  if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 /**
- * Resolve a contact only where at least two independent, normalized identity
- * fields agree. `null` means that fewer than two usable fields were supplied
- * or no candidate qualifies. Ambiguous matches intentionally throw rather
- * than silently choosing or creating another duplicate.
+ * Resolve a contact where at least two independent, normalized identity
+ * fields agree. Ambiguous matches are ranked instead of thrown so webhook
+ * intake can attach the lead and flag it for review.
+ *
+ * Ranking among conflict candidates:
+ * 1. matches both email and phone
+ * 2. most matched identity fields (name/email/phone)
+ * 3. most recent lead/activity
+ * 4. most recently updated
+ * 5. lowest id
  */
-export async function findTwoFieldLeadIdentityContact(
+export async function resolveLeadIdentityContact(
   contractorId: string,
   identity: LeadIdentity,
-): Promise<string | null> {
-  if (identityFieldCount(identity) < 2) return null;
+): Promise<ResolvedLeadIdentityContact> {
+  if (identityFieldCount(identity) < 2) {
+    return { contactId: null, ambiguous: false, candidateIds: [] };
+  }
 
   const candidateConditions = [];
   if (identity.name) {
@@ -113,6 +153,17 @@ export async function findTwoFieldLeadIdentityContact(
     name: contacts.name,
     emails: contacts.emails,
     phones: contacts.phones,
+    updatedAt: contacts.updatedAt,
+    lastLeadAt: sql<Date | string | null>`(
+      SELECT MAX(${leads.createdAt}) FROM ${leads}
+      WHERE ${leads.contactId} = ${contacts.id}
+        AND ${leads.contractorId} = ${contractorId}
+    )`,
+    lastActivityAt: sql<Date | string | null>`(
+      SELECT MAX(${activities.createdAt}) FROM ${activities}
+      WHERE ${activities.contactId} = ${contacts.id}
+        AND ${activities.contractorId} = ${contractorId}
+    )`,
   }).from(contacts).where(and(
     eq(contacts.contractorId, contractorId),
     or(...candidateConditions)!,
@@ -124,6 +175,11 @@ export async function findTwoFieldLeadIdentityContact(
       id: candidate.id,
       fields,
       count: Number(fields.name) + Number(fields.email) + Number(fields.phone),
+      lastLeadOrActivityAt: Math.max(
+        timestampMs(candidate.lastLeadAt),
+        timestampMs(candidate.lastActivityAt),
+      ),
+      updatedAt: timestampMs(candidate.updatedAt),
     };
   }).filter(candidate => candidate.count > 0);
   const twoFieldCandidates = matchingCandidates.filter(candidate => candidate.count >= 2);
@@ -132,12 +188,39 @@ export async function findTwoFieldLeadIdentityContact(
   // A shared name alone is weak evidence, so it must not block an otherwise
   // unambiguous email/phone match. Conversely, two independent strong owners
   // prove that the incoming identity is split across records (e.g. A owns its
-  // email and B its phone), which must be resolved by a user.
+  // email and B its phone), which webhook intake ranks for review.
   if (twoFieldCandidates.length > 1 || new Set(strongOwners.map(candidate => candidate.id)).size > 1) {
     const conflicts = twoFieldCandidates.length > 1 ? twoFieldCandidates : strongOwners;
-    throw new LeadIdentityAmbiguityError(conflicts.map(candidate => candidate.id));
+    const ranked = [...conflicts].sort(compareRankedCandidates);
+    return {
+      contactId: ranked[0]?.id ?? null,
+      ambiguous: true,
+      candidateIds: ranked.map(candidate => candidate.id),
+    };
   }
-  return twoFieldCandidates[0]?.id ?? null;
+  const contactId = twoFieldCandidates[0]?.id ?? null;
+  return {
+    contactId,
+    ambiguous: false,
+    candidateIds: contactId ? [contactId] : [],
+  };
+}
+
+/**
+ * Resolve a contact only where at least two independent, normalized identity
+ * fields agree. `null` means that fewer than two usable fields were supplied
+ * or no candidate qualifies. Ambiguous matches intentionally throw rather
+ * than silently choosing or creating another duplicate.
+ */
+export async function findTwoFieldLeadIdentityContact(
+  contractorId: string,
+  identity: LeadIdentity,
+): Promise<string | null> {
+  const resolved = await resolveLeadIdentityContact(contractorId, identity);
+  if (resolved.ambiguous) {
+    throw new LeadIdentityAmbiguityError(resolved.candidateIds);
+  }
+  return resolved.contactId;
 }
 
 export interface LeadIdentityLock {
