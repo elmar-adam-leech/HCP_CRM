@@ -21,6 +21,7 @@ import {
   acquireLeadIdentityLock,
   findTwoFieldLeadIdentityContact,
   normalizeLeadIdentity,
+  resolveLeadIdentityContact,
 } from './lead-identity';
 
 const log = logger('LeadIngestion');
@@ -72,6 +73,11 @@ export interface IngestLeadInput {
    * alter the single-identifier matching used by messaging, HCP or booking.
    */
   identityPolicy?: 'two-field';
+  /**
+   * Webhook intake attaches an ambiguous two-field match to the ranked
+   * contact instead of throwing. Other callers keep the default reject path.
+   */
+  identityAmbiguityPolicy?: 'reject' | 'attach';
 
   ipAddress?: string;
   consentMetadata?: Record<string, unknown>;
@@ -82,6 +88,41 @@ export interface IngestLeadResult {
   lead: Lead;
   isNewContact: boolean;
   skippedDuplicateLead: boolean;
+  identityAmbiguous: boolean;
+  candidateIds: string[];
+}
+
+const IDENTITY_REVIEW_TAG = 'identity-review';
+
+function identityReviewNote(candidateIds: string[]): string {
+  return `Identity review: candidate contacts ${candidateIds.join(', ')}`;
+}
+
+async function markIdentityReview(
+  contact: Contact,
+  contractorId: string,
+  candidateIds: string[],
+): Promise<Contact> {
+  const note = identityReviewNote(candidateIds);
+  const existingTags = contact.tags || [];
+  const existingNotes = contact.notes || '';
+  const patch: Partial<Contact> = {};
+  if (!existingTags.includes(IDENTITY_REVIEW_TAG)) {
+    patch.tags = [...existingTags, IDENTITY_REVIEW_TAG];
+  }
+  if (!existingNotes.includes(note)) {
+    patch.notes = existingNotes.trim() ? `${existingNotes}\n${note}` : note;
+  }
+  if (Object.keys(patch).length === 0) return contact;
+  const updated = await storage.updateContact(contact.id, patch, contractorId);
+  return updated ?? contact;
+}
+
+function identityResultFields(
+  identityAmbiguous: boolean,
+  candidateIds: string[],
+): Pick<IngestLeadResult, 'identityAmbiguous' | 'candidateIds'> {
+  return { identityAmbiguous, candidateIds };
 }
 
 /**
@@ -258,6 +299,10 @@ async function ingestLeadAttempt(
     const receiptContact = submissionLead
       ? await storage.getContact(submissionLead.contactId, contractorId)
       : undefined;
+    let identityAmbiguous = false;
+    let candidateIds: string[] = [];
+    const attachAmbiguousIdentity = input.identityAmbiguityPolicy === 'attach' && !!twoFieldIdentity;
+
     if (submissionLead && receiptContact) {
       // The previous attempt may have committed the contact and lead but
       // failed before the capture activity (or a later enrichment/note update).
@@ -287,11 +332,20 @@ async function ingestLeadAttempt(
         if (updated) finalizedContact = updated;
       }
       await recordLeadCaptureActivity(contractorId, finalizedContact.id, submissionLead.id, input);
+      if (attachAmbiguousIdentity && twoFieldIdentity) {
+        const resolved = await resolveLeadIdentityContact(contractorId, twoFieldIdentity);
+        identityAmbiguous = resolved.ambiguous;
+        candidateIds = resolved.candidateIds;
+        if (identityAmbiguous) {
+          finalizedContact = await markIdentityReview(finalizedContact, contractorId, candidateIds);
+        }
+      }
       return {
         contact: finalizedContact,
         lead: submissionLead,
         isNewContact: false,
         skippedDuplicateLead: true,
+        ...identityResultFields(identityAmbiguous, candidateIds),
       };
     }
 
@@ -309,15 +363,30 @@ async function ingestLeadAttempt(
     // A two-field lead policy is intentionally non-bypassable. Callers may
     // exclude a notification sender before reaching ingestion, but cannot
     // accidentally turn off matching for the extracted person's identity.
-    const existingContactId = submissionContact?.id ?? (input.skipContactMatching && !twoFieldIdentity
-      ? null
-      : twoFieldIdentity
-        ? await findTwoFieldLeadIdentityContact(contractorId, twoFieldIdentity)
-        : await storage.findMatchingContact(
-            contractorId,
-            emails.length > 0 ? emails : undefined,
-            normalizedPhones.length > 0 ? normalizedPhones : undefined
-          ));
+    let existingContactId: string | null | undefined = submissionContact?.id;
+    if (existingContactId && attachAmbiguousIdentity && twoFieldIdentity) {
+      const resolved = await resolveLeadIdentityContact(contractorId, twoFieldIdentity);
+      identityAmbiguous = resolved.ambiguous;
+      candidateIds = resolved.candidateIds;
+    }
+    if (!existingContactId) {
+      if (input.skipContactMatching && !twoFieldIdentity) {
+        existingContactId = null;
+      } else if (twoFieldIdentity && attachAmbiguousIdentity) {
+        const resolved = await resolveLeadIdentityContact(contractorId, twoFieldIdentity);
+        identityAmbiguous = resolved.ambiguous;
+        candidateIds = resolved.candidateIds;
+        existingContactId = resolved.contactId;
+      } else if (twoFieldIdentity) {
+        existingContactId = await findTwoFieldLeadIdentityContact(contractorId, twoFieldIdentity);
+      } else {
+        existingContactId = await storage.findMatchingContact(
+          contractorId,
+          emails.length > 0 ? emails : undefined,
+          normalizedPhones.length > 0 ? normalizedPhones : undefined
+        );
+      }
+    }
 
   let contact: Contact | undefined;
   let isNewContact = false;
@@ -415,11 +484,15 @@ async function ingestLeadAttempt(
           ? await recordLeadSubmissionReceipt(recentLeads[0].id, contractorId, creationKey)
           : undefined;
         await recordLeadCaptureActivity(contractorId, contact.id, recentLeads[0].id, input);
+        if (identityAmbiguous) {
+          contact = await markIdentityReview(contact, contractorId, candidateIds);
+        }
         return {
           contact,
           lead: receiptLead || savedLead || existingLead[0],
           isNewContact: false,
           skippedDuplicateLead: true,
+          ...identityResultFields(identityAmbiguous, candidateIds),
         };
       }
     }
@@ -483,10 +556,14 @@ async function ingestLeadAttempt(
       state: input.state,
       zip: input.zip,
       source: input.source,
-      notes: input.notes,
+      notes: identityAmbiguous
+        ? [input.notes, identityReviewNote(candidateIds)].filter(Boolean).join('\n')
+        : input.notes,
       ...(noteKey && { noteSubmissionKeys: [noteKey] }),
       ...(creationKey && { submissionCreationKey: creationKey }),
-      tags: input.tags,
+      tags: identityAmbiguous
+        ? Array.from(new Set([...(input.tags || []), IDENTITY_REVIEW_TAG]))
+        : input.tags,
       type: 'lead',
       status: 'new',
       ...(input.utmSource && { utmSource: input.utmSource }),
@@ -517,6 +594,10 @@ async function ingestLeadAttempt(
   }, contractorId);
 
   await recordLeadCaptureActivity(contractorId, contact.id, lead.id, input);
+
+  if (identityAmbiguous) {
+    contact = await markIdentityReview(contact, contractorId, candidateIds);
+  }
 
   // The lock is not needed after the contact/lead/activity writes are durable.
   // Release it before starting any integration or workflow work.
@@ -782,7 +863,13 @@ async function ingestLeadAttempt(
   }).catch(err => log.error('Consent log error (non-fatal):', err));
 
   log.info(`Ingested lead ${lead.id} for contact ${contact.id} (source=${input.source}, new=${isNewContact})`);
-  return { contact, lead, isNewContact, skippedDuplicateLead: false };
+  return {
+    contact,
+    lead,
+    isNewContact,
+    skippedDuplicateLead: false,
+    ...identityResultFields(identityAmbiguous, candidateIds),
+  };
   } finally {
     await identityLock?.release();
   }

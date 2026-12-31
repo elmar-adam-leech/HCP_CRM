@@ -340,6 +340,120 @@ describe('ingestLead tracking and contact mapping', () => {
     expect(h.storage.createLead).not.toHaveBeenCalled();
   });
 
+  it('attaches an ambiguous webhook lead to the ranked contact and flags it for review', async () => {
+    h.identitySelectResults = [[
+      makeContact({
+        id: 'contact-b',
+        phones: ['(415) 555-1212'],
+        lastLeadAt: new Date('2026-01-01T00:00:00.000Z'),
+      }),
+      makeContact({
+        id: 'contact-a',
+        phones: ['(415) 555-1212'],
+        lastLeadAt: new Date('2026-02-01T00:00:00.000Z'),
+      }),
+    ]];
+    h.contact = makeContact({
+      id: 'contact-a',
+      phones: ['(415) 555-1212'],
+    });
+    h.storage.getContact.mockResolvedValue(h.contact);
+    h.selectResults = [[]];
+
+    const result = await ingestLead(TENANT, input({
+      phones: ['4155551212'],
+      identityPolicy: 'two-field',
+      identityAmbiguityPolicy: 'attach',
+    }));
+
+    expect(result.identityAmbiguous).toBe(true);
+    expect(result.candidateIds).toEqual(['contact-a', 'contact-b']);
+    expect(result.contact.id).toBe('contact-a');
+    expect(result.lead.id).toBe('lead-created');
+    expect(h.storage.createContact).not.toHaveBeenCalled();
+    expect(h.storage.createLead).toHaveBeenCalled();
+    expect(h.storage.updateContact).toHaveBeenCalledWith(
+      'contact-a',
+      expect.objectContaining({
+        tags: ['identity-review'],
+        notes: expect.stringContaining('contact-a, contact-b'),
+      }),
+      TENANT,
+    );
+  });
+
+  it('attaches a split email/phone webhook identity instead of throwing', async () => {
+    h.identitySelectResults = [[
+      makeContact({ id: 'email-owner', phones: [] }),
+      makeContact({
+        id: 'phone-owner',
+        name: 'Different Person',
+        emails: [],
+        phones: ['(415) 555-1212'],
+      }),
+    ]];
+    h.contact = makeContact({ id: 'email-owner', phones: [] });
+    h.storage.getContact.mockResolvedValue(h.contact);
+    h.selectResults = [[]];
+
+    const result = await ingestLead(TENANT, input({
+      phones: ['4155551212'],
+      identityPolicy: 'two-field',
+      identityAmbiguityPolicy: 'attach',
+    }));
+
+    expect(result.identityAmbiguous).toBe(true);
+    expect(result.candidateIds).toEqual(expect.arrayContaining(['email-owner', 'phone-owner']));
+    expect(result.lead.id).toBe('lead-created');
+    expect(h.storage.createLead).toHaveBeenCalled();
+  });
+
+  it('breaks webhook ranking ties by most recent activity, then lowest id', async () => {
+    h.identitySelectResults = [[
+      makeContact({
+        id: 'contact-z',
+        phones: ['(415) 555-1212'],
+        lastLeadAt: new Date('2026-03-01T00:00:00.000Z'),
+      }),
+      makeContact({
+        id: 'contact-m',
+        phones: ['(415) 555-1212'],
+        lastLeadAt: new Date('2026-03-01T00:00:00.000Z'),
+      }),
+      makeContact({
+        id: 'contact-a',
+        phones: ['(415) 555-1212'],
+        lastActivityAt: new Date('2026-04-01T00:00:00.000Z'),
+      }),
+    ]];
+    h.contact = makeContact({ id: 'contact-a', phones: ['(415) 555-1212'] });
+    h.storage.getContact.mockResolvedValue(h.contact);
+    h.selectResults = [[]];
+
+    const recent = await ingestLead(TENANT, input({
+      phones: ['4155551212'],
+      identityPolicy: 'two-field',
+      identityAmbiguityPolicy: 'attach',
+    }));
+    expect(recent.contact.id).toBe('contact-a');
+
+    h.identitySelectResults = [[
+      makeContact({ id: 'contact-z', phones: ['(415) 555-1212'] }),
+      makeContact({ id: 'contact-b', phones: ['(415) 555-1212'] }),
+    ]];
+    h.contact = makeContact({ id: 'contact-b', phones: ['(415) 555-1212'] });
+    h.storage.getContact.mockResolvedValue(h.contact);
+    h.selectResults = [[]];
+
+    const tied = await ingestLead(TENANT, input({
+      phones: ['4155551212'],
+      identityPolicy: 'two-field',
+      identityAmbiguityPolicy: 'attach',
+    }));
+    expect(tied.contact.id).toBe('contact-b');
+    expect(tied.candidateIds[0]).toBe('contact-b');
+  });
+
   it('rejects split identity ownership and does not let the policy bypass matching', async () => {
     h.identitySelectResults = [[
       makeContact({ id: 'name-email-owner', phones: [] }),

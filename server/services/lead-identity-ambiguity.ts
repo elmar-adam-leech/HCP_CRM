@@ -2,6 +2,15 @@ import { notifications } from '@shared/schema';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../db';
 import { storage } from '../storage';
+import { maskEmail, maskPhone } from '../utils/pii-redactor';
+
+export interface LeadIdentityAmbiguityNotice {
+  leadId?: string;
+  submittedName?: string;
+  source?: string;
+  email?: string | null;
+  phone?: string | null;
+}
 
 export function isLeadIdentityAmbiguity(error: unknown): error is Error & { code: 'LEAD_IDENTITY_AMBIGUOUS' } {
   return !!error
@@ -24,6 +33,7 @@ export async function notifyLeadIdentityAmbiguity(
   reference: string | undefined,
   error: Error,
   retryInstruction = 'Retry the submission after resolving the duplicate contacts.',
+  notice?: LeadIdentityAmbiguityNotice,
 ): Promise<void> {
   const recipients = Array.from(new Set(
     (await storage.getContractorUsers(contractorId))
@@ -33,11 +43,28 @@ export async function notifyLeadIdentityAmbiguity(
   if (recipients.length === 0) return;
 
   const title = 'Lead needs duplicate-contact review';
-  const message = [
-    `A ${channel} lead${reference ? ` (${reference})` : ''} matched multiple contacts and was not imported.`,
-    error.message,
-    retryInstruction,
-  ].join(' ');
+  const maskedEmail = notice?.email ? maskEmail(notice.email) : '';
+  const maskedPhone = notice?.phone ? maskPhone(notice.phone) : '';
+  const importedDetails = notice?.leadId
+    ? [
+        notice.submittedName ? `Name: ${notice.submittedName}.` : '',
+        notice.source ? `Source: ${notice.source}.` : '',
+        maskedEmail ? `Email: ${maskedEmail}.` : '',
+        maskedPhone ? `Phone: ${maskedPhone}.` : '',
+      ].filter(Boolean).join(' ')
+    : '';
+  const message = notice?.leadId
+    ? [
+        `A ${channel} lead${reference ? ` (${reference})` : ''} matched multiple contacts and was imported as lead ${notice.leadId} for review.`,
+        importedDetails,
+        error.message,
+        retryInstruction,
+      ].filter(Boolean).join(' ')
+    : [
+        `A ${channel} lead${reference ? ` (${reference})` : ''} matched multiple contacts and was not imported.`,
+        error.message,
+        retryInstruction,
+      ].join(' ');
 
   await Promise.all(recipients.map(async userId => {
     const existing = await db.select({ id: notifications.id })

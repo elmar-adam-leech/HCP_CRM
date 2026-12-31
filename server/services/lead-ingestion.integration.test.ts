@@ -227,6 +227,135 @@ d('lead ingestion two-field identity (real Postgres)', () => {
     expect(await tenantRows()).toHaveLength(2);
   });
 
+  it('attaches an ambiguous webhook lead, tags it for review, and keeps submission retries idempotent', async () => {
+    const [older] = await db.insert(contacts).values({
+      name: 'Ada Example',
+      emails: ['ada@example.test'],
+      phones: ['(415) 555-1212'],
+      contractorId,
+      type: 'lead',
+      status: 'new',
+    }).returning();
+    const [newer] = await db.insert(contacts).values({
+      name: 'Ada Example',
+      emails: ['ada@example.test'],
+      phones: ['(415) 555-1212'],
+      contractorId,
+      type: 'lead',
+      status: 'new',
+    }).returning();
+    await db.insert(leads).values({
+      contactId: older.id,
+      contractorId,
+      status: 'new',
+      source: 'older-history',
+    });
+    await db.insert(leads).values({
+      contactId: newer.id,
+      contractorId,
+      status: 'new',
+      source: 'newer-history',
+    });
+    await db.execute(sql`
+      UPDATE leads
+      SET created_at = NOW() - INTERVAL '3 days'
+      WHERE contact_id = ${older.id} AND contractor_id = ${contractorId}
+    `);
+    await db.execute(sql`
+      UPDATE leads
+      SET created_at = NOW() - INTERVAL '2 days'
+      WHERE contact_id = ${newer.id} AND contractor_id = ${contractorId}
+    `);
+
+    const submissionId = unique('ambiguous-webhook');
+    const first = await ingestLead(contractorId, leadInput({
+      identityAmbiguityPolicy: 'attach',
+      submissionId,
+      source: 'webhook',
+      notes: 'please call',
+    }));
+    expect(first.identityAmbiguous).toBe(true);
+    expect(first.candidateIds).toEqual(expect.arrayContaining([older.id, newer.id]));
+    expect(first.contact.id).toBe(newer.id);
+    expect(first.skippedDuplicateLead).toBe(false);
+    expect(first.contact.tags).toEqual(expect.arrayContaining(['identity-review']));
+    expect(first.contact.notes).toContain(older.id);
+    expect(first.contact.notes).toContain(newer.id);
+
+    const retry = await ingestLead(contractorId, leadInput({
+      identityAmbiguityPolicy: 'attach',
+      submissionId,
+      source: 'webhook',
+      notes: 'please call',
+    }));
+    expect(retry.lead.id).toBe(first.lead.id);
+    expect(retry.skippedDuplicateLead).toBe(true);
+    const createdLeads = await db.select({ id: leads.id }).from(leads)
+      .where(and(eq(leads.contractorId, contractorId), eq(leads.contactId, newer.id)));
+    expect(createdLeads).toHaveLength(2);
+    expect(createdLeads.filter(row => row.id === first.lead.id)).toHaveLength(1);
+  });
+
+  it('attaches a webhook lead when email and phone live on different contacts', async () => {
+    const [emailOwner] = await db.insert(contacts).values({
+      name: 'Ada Example',
+      emails: ['ada@example.test'],
+      phones: [],
+      contractorId,
+      type: 'lead',
+      status: 'new',
+    }).returning();
+    const [phoneOwner] = await db.insert(contacts).values({
+      name: 'Someone Else',
+      emails: [],
+      phones: ['(415) 555-1212'],
+      contractorId,
+      type: 'lead',
+      status: 'new',
+    }).returning();
+
+    const result = await ingestLead(contractorId, leadInput({
+      identityAmbiguityPolicy: 'attach',
+      source: 'webhook',
+    }));
+    expect(result.identityAmbiguous).toBe(true);
+    expect(result.candidateIds).toEqual(expect.arrayContaining([emailOwner.id, phoneOwner.id]));
+    expect([emailOwner.id, phoneOwner.id]).toContain(result.contact.id);
+    expect(result.contact.tags).toEqual(expect.arrayContaining(['identity-review']));
+    expect(result.lead.id).toBeTruthy();
+  });
+
+  it('attaches a webhook lead when contacts share a phone but not an email', async () => {
+    const [first] = await db.insert(contacts).values({
+      name: 'Ada Example',
+      emails: ['ada@example.test'],
+      phones: ['(415) 555-1212'],
+      contractorId,
+      type: 'lead',
+      status: 'new',
+    }).returning();
+    const [second] = await db.insert(contacts).values({
+      name: 'Ada Example',
+      emails: ['other@example.test'],
+      phones: ['(415) 555-1212'],
+      contractorId,
+      type: 'lead',
+      status: 'new',
+    }).returning();
+
+    const result = await ingestLead(contractorId, leadInput({
+      identityAmbiguityPolicy: 'attach',
+      emails: ['ada@example.test'],
+      phones: ['(415) 555-1212'],
+      source: 'webhook',
+    }));
+    expect(result.identityAmbiguous).toBe(true);
+    expect(result.candidateIds).toEqual(expect.arrayContaining([first.id, second.id]));
+    expect(result.contact.id).toBe(first.id);
+    expect(result.lead.id).toBeTruthy();
+    expect(result.contact.tags).toEqual(expect.arrayContaining(['identity-review']));
+  });
+
   it('deduplicates at the 24-hour boundary, permits a later inquiry, and remembers a reused submission', async () => {
     const initial = await ingestLead(contractorId, leadInput({
       source: 'first-channel',

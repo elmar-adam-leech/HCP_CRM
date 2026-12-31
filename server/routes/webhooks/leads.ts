@@ -9,7 +9,7 @@ import { parse, parseISO, isValid } from "date-fns";
 import { ingestLead } from '../../services/lead-ingestion';
 import { storage } from "../../storage";
 import { getPublicBaseUrl } from "../../utils/public-base-url";
-import { isLeadIdentityAmbiguity, notifyLeadIdentityAmbiguity } from '../../services/lead-identity-ambiguity';
+import { notifyLeadIdentityAmbiguity } from '../../services/lead-identity-ambiguity';
 
 const log = logger('WebhookLeads');
 
@@ -332,6 +332,7 @@ export function registerLeadWebhookRoutes(app: Express): void {
         ipAddress: req.ip,
         followUpDate: parsedFollowUpDate,
         identityPolicy: 'two-field',
+        identityAmbiguityPolicy: 'attach',
         activityNote: notes
           ? `**Webhook lead received**\n\n${String(notes).trim()}`
           : '**Webhook lead received**',
@@ -340,6 +341,30 @@ export function registerLeadWebhookRoutes(app: Express): void {
         skipAutoAssign: false,
         skipHcpSync: false,
       });
+
+      if (result.identityAmbiguous) {
+        try {
+          await notifyLeadIdentityAmbiguity(
+            contractorId,
+            'webhook',
+            providerSubmissionId,
+            new Error(
+              `Unable to safely match this lead: two or more contacts (${result.candidateIds.join(', ')}) ` +
+              'match the submitted identity. The lead was attached to the ranked contact for review.',
+            ),
+            'Review the duplicate contacts and reassign the lead if needed.',
+            {
+              leadId: result.lead.id,
+              submittedName: String(name).trim(),
+              source: source ? String(source).trim() : 'External API',
+              email: emailsArray[0],
+              phone: phonesArray[0],
+            },
+          );
+        } catch (notificationError) {
+          log.error('Failed to notify admins about ambiguous webhook lead:', notificationError);
+        }
+      }
 
       log.info(`Lead created for contractor ${contractor.name}: ${result.lead.id} (${result.isNewContact ? 'new contact' : 'existing contact'}${result.skippedDuplicateLead ? ', duplicate skipped' : ''})`);
 
@@ -378,7 +403,10 @@ export function registerLeadWebhookRoutes(app: Express): void {
           status: result.lead.status,
           source: result.lead.source,
           createdAt: result.lead.createdAt
-        }
+        },
+        ...(result.identityAmbiguous
+          ? { identityAmbiguous: true, candidateIds: result.candidateIds }
+          : {}),
       };
 
       if (result.skippedDuplicateLead) {
@@ -399,23 +427,6 @@ export function registerLeadWebhookRoutes(app: Express): void {
       }
       
     } catch (error) {
-      if (isLeadIdentityAmbiguity(error)) {
-        try {
-          await notifyLeadIdentityAmbiguity(
-            req.params.contractorId,
-            'webhook',
-            providerSubmissionId,
-            error,
-          );
-        } catch (notificationError) {
-          log.error('Failed to notify admins about ambiguous webhook lead:', notificationError);
-        }
-        res.status(409).json({
-          message: 'Multiple existing contacts match this lead identity. Resolve the duplicate contacts, then retry this submission.',
-          code: 'LEAD_IDENTITY_AMBIGUOUS',
-        });
-        return;
-      }
       log.error('Processing error:', error);
       res.status(500).json({
         message: "Failed to process lead webhook",
