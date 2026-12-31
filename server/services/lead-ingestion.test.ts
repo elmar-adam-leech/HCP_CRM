@@ -16,6 +16,7 @@ const h = vi.hoisted(() => {
     markLeadContacted: vi.fn(),
     createContact: vi.fn(),
     createLead: vi.fn(),
+    updateLead: vi.fn(),
     createActivity: vi.fn(),
   };
   const housecallProService = {
@@ -269,6 +270,9 @@ beforeEach(() => {
   h.storage.createLead.mockImplementation(async (values: Record<string, unknown>, contractorId: string) => ({
     ...makeLead({ ...values, id: 'lead-created', contractorId }),
   }));
+  h.storage.updateLead.mockImplementation(async (id: string, patch: Record<string, unknown>) => ({
+    ...makeLead({ id, ...patch }),
+  }));
   h.storage.createActivity.mockResolvedValue(undefined);
 });
 
@@ -406,6 +410,63 @@ describe('ingestLead tracking and contact mapping', () => {
     expect(result.candidateIds).toEqual(expect.arrayContaining(['email-owner', 'phone-owner']));
     expect(result.lead.id).toBe('lead-created');
     expect(h.storage.createLead).toHaveBeenCalled();
+  });
+
+  it('does not copy ambiguous submitted identity fields onto the ranked contact', async () => {
+    h.identitySelectResults = [[
+      makeContact({
+        id: 'email-owner',
+        name: 'Ada Example',
+        emails: ['ada@example.test'],
+        phones: [],
+      }),
+      makeContact({
+        id: 'phone-owner',
+        name: 'Different Person',
+        emails: ['other@example.test'],
+        phones: ['(415) 555-1212'],
+      }),
+    ]];
+    h.contact = makeContact({
+      id: 'email-owner',
+      name: 'Ada Example',
+      emails: ['ada@example.test'],
+      phones: [],
+    });
+    h.storage.getContact.mockResolvedValue(h.contact);
+    h.selectResults = [[]];
+
+    const result = await ingestLead(TENANT, input({
+      name: 'Ada Example',
+      emails: ['ada@example.test'],
+      phones: ['4155551212'],
+      identityPolicy: 'two-field',
+      identityAmbiguityPolicy: 'attach',
+    }));
+
+    expect(result.identityAmbiguous).toBe(true);
+    expect(result.contact.id).toBe('email-owner');
+    expect(result.contact.name).toBe('Ada Example');
+    expect(result.contact.emails).toEqual(['ada@example.test']);
+    expect(result.contact.phones).toEqual([]);
+    const identityWrites = h.storage.updateContact.mock.calls.filter(([, patch]) => (
+      patch && typeof patch === 'object' && ('emails' in patch || 'phones' in patch || 'name' in patch)
+    ));
+    expect(identityWrites).toHaveLength(0);
+    expect(h.storage.createLead).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining('Submitted phones: 4155551212'),
+        rawPayload: expect.stringContaining('4155551212'),
+      }),
+      TENANT,
+    );
+    expect(h.storage.updateContact).toHaveBeenCalledWith(
+      'email-owner',
+      expect.objectContaining({
+        notes: expect.stringContaining('Submitted emails: ada@example.test'),
+      }),
+      TENANT,
+    );
   });
 
   it('breaks webhook ranking ties by most recent activity, then lowest id', async () => {

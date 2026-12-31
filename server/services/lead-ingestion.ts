@@ -94,16 +94,47 @@ export interface IngestLeadResult {
 
 const IDENTITY_REVIEW_TAG = 'identity-review';
 
-function identityReviewNote(candidateIds: string[]): string {
-  return `Identity review: candidate contacts ${candidateIds.join(', ')}`;
+function submittedIdentitySummary(
+  name: string,
+  emails: string[],
+  phones: string[],
+): string {
+  return [
+    `Submitted name: ${name}`,
+    `Submitted emails: ${emails.join(', ') || '(none)'}`,
+    `Submitted phones: ${phones.join(', ') || '(none)'}`,
+  ].join('; ');
+}
+
+function identityReviewNote(
+  candidateIds: string[],
+  submittedIdentity: string,
+): string {
+  return `Identity review: candidate contacts ${candidateIds.join(', ')}. ${submittedIdentity}`;
+}
+
+function leadMessageWithSubmittedIdentity(
+  message: string | null | undefined,
+  submittedIdentity: string,
+): string {
+  if (!message?.trim()) return submittedIdentity;
+  if (message.includes(submittedIdentity)) return message;
+  return `${message}\n${submittedIdentity}`;
+}
+
+function enrichmentWithoutIdentityFields<T extends { emails?: string[] }>(
+  input: T,
+): T {
+  return { ...input, emails: undefined };
 }
 
 async function markIdentityReview(
   contact: Contact,
   contractorId: string,
   candidateIds: string[],
+  submittedIdentity: string,
 ): Promise<Contact> {
-  const note = identityReviewNote(candidateIds);
+  const note = identityReviewNote(candidateIds, submittedIdentity);
   const existingTags = contact.tags || [];
   const existingNotes = contact.notes || '';
   const patch: Partial<Contact> = {};
@@ -116,6 +147,21 @@ async function markIdentityReview(
   if (Object.keys(patch).length === 0) return contact;
   const updated = await storage.updateContact(contact.id, patch, contractorId);
   return updated ?? contact;
+}
+
+async function storeSubmittedIdentityOnLead(
+  lead: Lead,
+  contractorId: string,
+  submittedIdentity: string,
+  rawPayload: string | undefined,
+): Promise<Lead> {
+  const patch: Partial<Lead> = {};
+  const nextMessage = leadMessageWithSubmittedIdentity(lead.message, submittedIdentity);
+  if (nextMessage !== (lead.message ?? '')) patch.message = nextMessage;
+  if (!lead.rawPayload && rawPayload) patch.rawPayload = rawPayload;
+  if (Object.keys(patch).length === 0) return lead;
+  const updated = await storage.updateLead(lead.id, patch, contractorId);
+  return updated ?? lead;
 }
 
 function identityResultFields(
@@ -302,6 +348,7 @@ async function ingestLeadAttempt(
     let identityAmbiguous = false;
     let candidateIds: string[] = [];
     const attachAmbiguousIdentity = input.identityAmbiguityPolicy === 'attach' && !!twoFieldIdentity;
+    const submittedIdentity = submittedIdentitySummary(input.name, emails, normalizedPhones);
 
     if (submissionLead && receiptContact) {
       // The previous attempt may have committed the contact and lead but
@@ -309,6 +356,11 @@ async function ingestLeadAttempt(
       // Complete only those idempotent receipt-owned writes; do not re-trigger
       // workflows, assignment or HCP effects for a provider retry.
       let finalizedContact = receiptContact;
+      if (attachAmbiguousIdentity && twoFieldIdentity) {
+        const resolved = await resolveLeadIdentityContact(contractorId, twoFieldIdentity);
+        identityAmbiguous = resolved.ambiguous;
+        candidateIds = resolved.candidateIds;
+      }
       if (noteKey) {
         const seen = sql`${noteKey} = ANY(COALESCE(${contacts.noteSubmissionKeys}, '{}'::text[]))`;
         const [saved] = await db.update(contacts).set({
@@ -326,23 +378,41 @@ async function ingestLeadAttempt(
         cacheInvalidation.invalidateContact(finalizedContact.id, contractorId);
         finalizedContact = saved;
       }
-      const enrichment = buildContactEnrichment(finalizedContact, enrichmentInput, normalizedPhones);
+      const receiptEnrichmentInput = identityAmbiguous
+        ? enrichmentWithoutIdentityFields(enrichmentInput)
+        : enrichmentInput;
+      const enrichment = buildContactEnrichment(
+        finalizedContact,
+        receiptEnrichmentInput,
+        identityAmbiguous ? [] : normalizedPhones,
+      );
       if (enrichment) {
         const updated = await storage.updateContact(finalizedContact.id, enrichment, contractorId);
         if (updated) finalizedContact = updated;
       }
       await recordLeadCaptureActivity(contractorId, finalizedContact.id, submissionLead.id, input);
-      if (attachAmbiguousIdentity && twoFieldIdentity) {
-        const resolved = await resolveLeadIdentityContact(contractorId, twoFieldIdentity);
-        identityAmbiguous = resolved.ambiguous;
-        candidateIds = resolved.candidateIds;
-        if (identityAmbiguous) {
-          finalizedContact = await markIdentityReview(finalizedContact, contractorId, candidateIds);
-        }
+      let retainedLead = submissionLead;
+      if (identityAmbiguous) {
+        finalizedContact = await markIdentityReview(
+          finalizedContact,
+          contractorId,
+          candidateIds,
+          submittedIdentity,
+        );
+        retainedLead = await storeSubmittedIdentityOnLead(
+          submissionLead,
+          contractorId,
+          submittedIdentity,
+          input.rawPayload ?? JSON.stringify({
+            name: input.name,
+            emails,
+            phones: normalizedPhones,
+          }),
+        );
       }
       return {
         contact: finalizedContact,
-        lead: submissionLead,
+        lead: retainedLead,
         isNewContact: false,
         skippedDuplicateLead: true,
         ...identityResultFields(identityAmbiguous, candidateIds),
@@ -472,7 +542,14 @@ async function ingestLeadAttempt(
           .limit(1);
         log.info(`Skipping duplicate lead for contact ${contact.id} — recent lead ${recentLeads[0].id} exists within ${dedupHours}h window`);
 
-        const enrichment = buildContactEnrichment(contact, enrichmentInput, normalizedPhones);
+        const duplicateEnrichmentInput = identityAmbiguous
+          ? enrichmentWithoutIdentityFields(enrichmentInput)
+          : enrichmentInput;
+        const enrichment = buildContactEnrichment(
+          contact,
+          duplicateEnrichmentInput,
+          identityAmbiguous ? [] : normalizedPhones,
+        );
         if (enrichment) {
           log.info(`Enriching contact ${contact.id} with new fields from duplicate lead: ${Object.keys(enrichment).join(', ')}`);
           const updated = await storage.updateContact(contact.id, enrichment, contractorId);
@@ -484,12 +561,23 @@ async function ingestLeadAttempt(
           ? await recordLeadSubmissionReceipt(recentLeads[0].id, contractorId, creationKey)
           : undefined;
         await recordLeadCaptureActivity(contractorId, contact.id, recentLeads[0].id, input);
+        let retainedLead = receiptLead || savedLead || existingLead[0];
         if (identityAmbiguous) {
-          contact = await markIdentityReview(contact, contractorId, candidateIds);
+          contact = await markIdentityReview(contact, contractorId, candidateIds, submittedIdentity);
+          retainedLead = await storeSubmittedIdentityOnLead(
+            retainedLead,
+            contractorId,
+            submittedIdentity,
+            input.rawPayload ?? JSON.stringify({
+              name: input.name,
+              emails,
+              phones: normalizedPhones,
+            }),
+          );
         }
         return {
           contact,
-          lead: receiptLead || savedLead || existingLead[0],
+          lead: retainedLead,
           isNewContact: false,
           skippedDuplicateLead: true,
           ...identityResultFields(identityAmbiguous, candidateIds),
@@ -515,7 +603,14 @@ async function ingestLeadAttempt(
         promotionUpdate.status = 'new';
       }
 
-      const enrichment = buildContactEnrichment(contact, enrichmentInput, normalizedPhones);
+      const existingEnrichmentInput = identityAmbiguous
+        ? enrichmentWithoutIdentityFields(enrichmentInput)
+        : enrichmentInput;
+      const enrichment = buildContactEnrichment(
+        contact,
+        existingEnrichmentInput,
+        identityAmbiguous ? [] : normalizedPhones,
+      );
       const combined = enrichment || Object.keys(promotionUpdate).length > 0
         ? { ...(enrichment || {}), ...promotionUpdate }
         : null;
@@ -524,7 +619,11 @@ async function ingestLeadAttempt(
         log.info(`Updating existing contact ${contact.id} with fields from new lead: ${Object.keys(combined).join(', ')}${promote ? ` (promoting type ${contact.type} → lead)` : ''}`);
         const updated = await storage.updateContact(contact.id, combined as Partial<Contact>, contractorId);
         if (updated) contact = updated;
-      } else if (normalizedPhones.length > 0 && (!contact.phones || contact.phones.length === 0)) {
+      } else if (
+        !identityAmbiguous
+        && normalizedPhones.length > 0
+        && (!contact.phones || contact.phones.length === 0)
+      ) {
         const updated = await storage.updateContact(contact.id, { phones: normalizedPhones }, contractorId);
         if (updated) contact = updated;
       }
@@ -557,7 +656,7 @@ async function ingestLeadAttempt(
       zip: input.zip,
       source: input.source,
       notes: identityAmbiguous
-        ? [input.notes, identityReviewNote(candidateIds)].filter(Boolean).join('\n')
+        ? [input.notes, identityReviewNote(candidateIds, submittedIdentity)].filter(Boolean).join('\n')
         : input.notes,
       ...(noteKey && { noteSubmissionKeys: [noteKey] }),
       ...(creationKey && { submissionCreationKey: creationKey }),
@@ -581,8 +680,12 @@ async function ingestLeadAttempt(
     contactId: contact.id,
     status: 'new',
     source: input.source,
-    message: input.message,
-    rawPayload: input.rawPayload,
+    message: identityAmbiguous
+      ? leadMessageWithSubmittedIdentity(input.message, submittedIdentity)
+      : input.message,
+    rawPayload: input.rawPayload ?? (identityAmbiguous
+      ? JSON.stringify({ name: input.name, emails, phones: normalizedPhones })
+      : undefined),
     utmSource: input.utmSource,
     utmMedium: input.utmMedium,
     utmCampaign: input.utmCampaign,
@@ -596,7 +699,7 @@ async function ingestLeadAttempt(
   await recordLeadCaptureActivity(contractorId, contact.id, lead.id, input);
 
   if (identityAmbiguous) {
-    contact = await markIdentityReview(contact, contractorId, candidateIds);
+    contact = await markIdentityReview(contact, contractorId, candidateIds, submittedIdentity);
   }
 
   // The lock is not needed after the contact/lead/activity writes are durable.
